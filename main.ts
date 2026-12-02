@@ -2,9 +2,9 @@
 
 const SYMBOL = 'CBBTC';
 const MAX_SLIPPAGE_BPS = 50;
-const TARGET_GAIN_BPS = 24n;
-const STOP_LOSS_BPS = 32n;
-const MAX_HOLD_BARS = 10;
+const TARGET_GAIN_BPS = 20n;
+const STOP_LOSS_BPS = 28n;
+const MAX_HOLD_BARS = 8;
 const COOLDOWN_BARS = 1;
 
 interface State {
@@ -73,20 +73,16 @@ await runBars({
     }
 
     if (batch.seq - st.lastExitBar < COOLDOWN_BARS) return [];
-    if (st.closes.length < 4 || caps.max_orders_per_bar < 1) return [];
+    if (st.closes.length < 2 || caps.max_orders_per_bar < 1) return [];
 
     const c1 = st.closes[st.closes.length - 2]!;
-    const c2 = st.closes[st.closes.length - 3]!;
-    const c3 = st.closes[st.closes.length - 4]!;
-    if (c1 <= 0n || c2 <= 0n || c3 <= 0n) return [];
+    if (c1 <= 0n) return [];
 
     const r1 = ((closePrice - c1) * BPS) / c1;
-    const r2 = ((closePrice - c2) * BPS) / c2;
-    const r3 = ((closePrice - c3) * BPS) / c3;
-    if (r1 > -1n && r2 > -1n && r3 > -2n) return [];
+    if (r1 > 0n) return [];
 
     const weightRoom = state.weightRoom(SYMBOL);
-    let spend = (state.cash * 45n) / 100n;
+    let spend = (state.cash * 30n) / 100n;
     if (weightRoom < spend) spend = weightRoom;
     if (state.cash < spend) spend = state.cash;
 
