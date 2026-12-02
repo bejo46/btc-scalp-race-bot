@@ -2,20 +2,23 @@
 
 const SYMBOL = 'CBBTC';
 const MAX_SLIPPAGE_BPS = 50;
-const TARGET_GAIN_BPS = 8n;
-const STOP_LOSS_BPS = 18n;
-const MAX_HOLD_BARS = 2;
+const TARGET_GAIN_BPS = 22n;
+const STOP_LOSS_BPS = 28n;
+const MAX_HOLD_BARS = 8;
+const COOLDOWN_BARS = 1;
 
 interface State {
   closes: bigint[];
   entryBar: number;
   entryCost: bigint;
+  lastExitBar: number;
 }
 
 const st: State = {
   closes: [],
   entryBar: -999,
   entryCost: 0n,
+  lastExitBar: -999,
 };
 
 function pushBar(bar: Bar): void {
@@ -36,6 +39,7 @@ await runBars({
         st.entryBar = fill.fill_bar;
         st.entryCost = BigInt(fill.notional_quote_units);
       } else if (fill.side === 'sell') {
+        st.lastExitBar = fill.fill_bar;
         st.entryCost = 0n;
       }
     }
@@ -68,16 +72,19 @@ await runBars({
       return [];
     }
 
-    if (st.closes.length < 2 || caps.max_orders_per_bar < 1) return [];
+    if (batch.seq - st.lastExitBar < COOLDOWN_BARS) return [];
+    if (st.closes.length < 4 || caps.max_orders_per_bar < 1) return [];
 
     const c1 = st.closes[st.closes.length - 2]!;
-    if (c1 <= 0n) return [];
+    const c3 = st.closes[st.closes.length - 4]!;
+    if (c1 <= 0n || c3 <= 0n) return [];
 
     const r1 = ((closePrice - c1) * BPS) / c1;
-    if (r1 > 1n) return [];
+    const r3 = ((closePrice - c3) * BPS) / c3;
+    if (r1 > -2n && r3 > -4n) return [];
 
     const weightRoom = state.weightRoom(SYMBOL);
-    let spend = (state.cash * 35n) / 100n;
+    let spend = (state.cash * 50n) / 100n;
     if (weightRoom < spend) spend = weightRoom;
     if (state.cash < spend) spend = state.cash;
 
