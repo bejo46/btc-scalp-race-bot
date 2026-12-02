@@ -2,23 +2,20 @@
 
 const SYMBOL = 'CBBTC';
 const MAX_SLIPPAGE_BPS = 50;
-const TARGET_GAIN_BPS = 20n;
-const STOP_LOSS_BPS = 28n;
-const MAX_HOLD_BARS = 8;
-const COOLDOWN_BARS = 1;
+const TARGET_GAIN_BPS = 14n;
+const STOP_LOSS_BPS = 22n;
+const MAX_HOLD_BARS = 4;
 
 interface State {
   closes: bigint[];
-  entryBar: number;
+  lastBuySeq: number;
   entryCost: bigint;
-  lastExitBar: number;
 }
 
 const st: State = {
   closes: [],
-  entryBar: -999,
+  lastBuySeq: -999,
   entryCost: 0n,
-  lastExitBar: -999,
 };
 
 function pushBar(bar: Bar): void {
@@ -36,10 +33,8 @@ await runBars({
     for (const fill of batch.fills) {
       if (fill.symbol !== SYMBOL || fill.status !== 'filled') continue;
       if (fill.side === 'buy') {
-        st.entryBar = fill.fill_bar;
         st.entryCost = BigInt(fill.notional_quote_units);
       } else if (fill.side === 'sell') {
-        st.lastExitBar = fill.fill_bar;
         st.entryCost = 0n;
       }
     }
@@ -55,7 +50,7 @@ await runBars({
     const floorBuy = minNotional > 100_000_000n ? minNotional : 100_000_000n;
 
     if (pos !== undefined && pos.qty > 0n) {
-      const heldBars = Math.max(0, batch.seq - st.entryBar);
+      const heldBars = st.lastBuySeq >= 0 ? Math.max(0, batch.seq - st.lastBuySeq) : 0;
       const markVal = state.value(SYMBOL, pos.qty, closePrice);
       const costRef = st.entryCost > 0n ? st.entryCost : pos.cost;
       const gainBps = costRef > 0n ? ((markVal - costRef) * BPS) / costRef : 0n;
@@ -72,14 +67,13 @@ await runBars({
       return [];
     }
 
-    if (batch.seq - st.lastExitBar < COOLDOWN_BARS) return [];
     if (st.closes.length < 2 || caps.max_orders_per_bar < 1) return [];
 
     const c1 = st.closes[st.closes.length - 2]!;
     if (c1 <= 0n) return [];
 
     const r1 = ((closePrice - c1) * BPS) / c1;
-    if (r1 > 0n) return [];
+    if (r1 > 2n) return [];
 
     const weightRoom = state.weightRoom(SYMBOL);
     let spend = (state.cash * 30n) / 100n;
@@ -98,6 +92,7 @@ await runBars({
     const estCost = BigInt(fees.fee_bps) + BigInt(fees.slippage_bps) + estImpact;
     if (estCost > BigInt(MAX_SLIPPAGE_BPS)) return [];
 
+    st.lastBuySeq = batch.seq;
     const buyOrder: BuyInput = {
       side: 'buy',
       symbol: SYMBOL,
