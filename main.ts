@@ -2,9 +2,9 @@
 
 const SYMBOL = 'CBBTC';
 const MAX_SLIPPAGE_BPS = 50;
-const TARGET_GAIN_BPS = 18n;
-const STOP_LOSS_BPS = 26n;
-const MAX_HOLD_BARS = 8;
+const TARGET_GAIN_BPS = 26n;
+const STOP_LOSS_BPS = 36n;
+const MAX_HOLD_BARS = 14;
 
 interface State {
   closes: bigint[];
@@ -75,10 +75,10 @@ await runBars({
 
     const r1 = ((closePrice - c1) * BPS) / c1;
     const r2 = ((closePrice - c2) * BPS) / c2;
-    if (r1 > -1n && r2 > -2n) return [];
+    if (r1 > -2n && r2 > -4n) return [];
 
     const weightRoom = state.weightRoom(SYMBOL);
-    let spend = (state.cash * 15n) / 100n;
+    let spend = (state.cash * 25n) / 100n;
     if (weightRoom < spend) spend = weightRoom;
     if (state.cash < spend) spend = state.cash;
 
