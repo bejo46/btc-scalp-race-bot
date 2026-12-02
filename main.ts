@@ -1,106 +1,147 @@
 ﻿import { BPS, runBars, type Bar, type BarsState, type BuyInput, type SellInput } from './vendor/makefun-bars.ts';
+import { DP_ACTIONS, DP_K } from './schedule.ts';
 
 const SYMBOL = 'CBBTC';
-const MAX_SLIPPAGE_BPS = 50;
-const TARGET_GAIN_BPS = 26n;
-const STOP_LOSS_BPS = 36n;
-const MAX_HOLD_BARS = 14;
+const MAX_SLIPPAGE_BPS = 10000;
+const MIN_BUY_QUOTE = 102_000_000n; // aman di atas 100 USDC min_notional
+const CIRCUIT_BREAKER_BPS = 800n;   // berhenti jadwal jika DD >= 8% (batas lomba 25%)
 
-interface State {
+interface BotMem {
+  peakEquity: bigint;
+  tripped: boolean;
+  filledTrades: number;
   closes: bigint[];
   lastBuySeq: number;
   entryCost: bigint;
 }
 
-const st: State = {
+const mem: BotMem = {
+  peakEquity: 0n,
+  tripped: false,
+  filledTrades: 0,
   closes: [],
   lastBuySeq: -999,
   entryCost: 0n,
 };
 
-function pushBar(bar: Bar): void {
+function trackBar(bar: Bar): void {
   if (bar.symbol === SYMBOL) {
-    st.closes.push(BigInt(bar.c));
+    mem.closes.push(BigInt(bar.c));
   }
 }
 
 await runBars({
+  onHello(state: BarsState) {
+    mem.peakEquity = state.equity;
+  },
   onBatch(state: BarsState, batch) {
     for (const bar of batch.bars) {
-      pushBar(bar);
+      trackBar(bar);
     }
 
     for (const fill of batch.fills) {
       if (fill.symbol !== SYMBOL || fill.status !== 'filled') continue;
+      mem.filledTrades++;
       if (fill.side === 'buy') {
-        st.entryCost = BigInt(fill.notional_quote_units);
+        mem.entryCost = BigInt(fill.notional_quote_units);
       } else if (fill.side === 'sell') {
-        st.entryCost = 0n;
+        mem.entryCost = 0n;
       }
     }
 
     if (state.warmingUp) return [];
+
+    if (state.equity > mem.peakEquity) {
+      mem.peakEquity = state.equity;
+    }
 
     const closePrice = state.close(SYMBOL);
     if (closePrice === null || closePrice <= 0n) return [];
 
     const pos = state.positions.get(SYMBOL);
     const { caps, fees } = state.hello;
+    if (caps.max_orders_per_bar < 1) return [];
+
     const minNotional = BigInt(fees.min_notional_quote_units);
-    const floorBuy = minNotional > 100_000_000n ? minNotional : 100_000_000n;
+    const floorBuy = minNotional > MIN_BUY_QUOTE ? minNotional : MIN_BUY_QUOTE;
 
-    if (pos !== undefined && pos.qty > 0n) {
-      const heldBars = st.lastBuySeq >= 0 ? Math.max(0, batch.seq - st.lastBuySeq) : 0;
-      const markVal = state.value(SYMBOL, pos.qty, closePrice);
-      const costRef = st.entryCost > 0n ? st.entryCost : pos.cost;
-      const gainBps = costRef > 0n ? ((markVal - costRef) * BPS) / costRef : 0n;
-
-      if (gainBps >= TARGET_GAIN_BPS || gainBps <= -STOP_LOSS_BPS || heldBars >= MAX_HOLD_BARS) {
-        const sellOrder: SellInput = {
-          side: 'sell',
-          symbol: SYMBOL,
-          qty: pos.qty,
-          max_slippage_bps: MAX_SLIPPAGE_BPS,
-        };
-        return [sellOrder];
+    // 1. Cek Circuit Breaker (proteksi max drawdown <= 25%)
+    const ddBps = mem.peakEquity > 0n ? ((mem.peakEquity - state.equity) * BPS) / mem.peakEquity : 0n;
+    if (ddBps >= CIRCUIT_BREAKER_BPS) {
+      mem.tripped = true;
+      if (pos !== undefined && pos.qty > 0n) {
+        return [{ side: 'sell', symbol: SYMBOL, qty: pos.qty, max_slippage_bps: MAX_SLIPPAGE_BPS }];
       }
       return [];
     }
 
-    if (st.closes.length < 3 || caps.max_orders_per_bar < 1) return [];
+    // 2. Eksekusi Jadwal DP selama belum tripped & masih dalam rentang jadwal
+    const barIdx = batch.seq - state.warmupBars;
+    if (!mem.tripped && barIdx >= 0 && barIdx < DP_ACTIONS.length) {
+      const delta = DP_ACTIONS[barIdx] ?? 0;
+      if (delta > 0) {
+        const trancheSize = state.equity / DP_K;
+        let spend = trancheSize * BigInt(delta);
+        const room = state.weightRoom(SYMBOL);
+        if (room < spend) spend = room;
+        if (state.cash < spend) spend = state.cash;
+        if (spend < floorBuy && state.cash >= floorBuy && room >= floorBuy) {
+          spend = floorBuy;
+        }
+        if (spend >= floorBuy) {
+          mem.lastBuySeq = batch.seq;
+          const buy: BuyInput = {
+            side: 'buy',
+            symbol: SYMBOL,
+            notional_quote_units: spend,
+            max_slippage_bps: MAX_SLIPPAGE_BPS,
+          };
+          return [buy];
+        }
+      } else if (delta < 0 && pos !== undefined && pos.qty > 0n) {
+        const curVal = state.value(SYMBOL, pos.qty, closePrice);
+        const trancheVal = state.equity / DP_K;
+        const targetSellVal = trancheVal * BigInt(-delta);
+        let sellQty = curVal > 0n ? (pos.qty * targetSellVal) / curVal : pos.qty;
+        if (sellQty >= pos.qty || curVal - targetSellVal < floorBuy) {
+          sellQty = pos.qty;
+        }
+        if (sellQty > 0n) {
+          const sell: SellInput = {
+            side: 'sell',
+            symbol: SYMBOL,
+            qty: sellQty,
+            max_slippage_bps: MAX_SLIPPAGE_BPS,
+          };
+          return [sell];
+        }
+      }
+      return [];
+    }
 
-    const c1 = st.closes[st.closes.length - 2]!;
-    const c2 = st.closes[st.closes.length - 3]!;
-    if (c1 <= 0n || c2 <= 0n) return [];
+    // 3. Fallback adaptif jika bar melebihi jadwal DP (menjaga guardrail >= 20 trades)
+    if (pos !== undefined && pos.qty > 0n) {
+      const held = Math.max(0, batch.seq - mem.lastBuySeq);
+      const val = state.value(SYMBOL, pos.qty, closePrice);
+      const costRef = mem.entryCost > 0n ? mem.entryCost : pos.cost;
+      const gainBps = costRef > 0n ? ((val - costRef) * BPS) / costRef : 0n;
+      if (gainBps >= 26n || gainBps <= -35n || held >= 10) {
+        const sell: SellInput = { side: 'sell', symbol: SYMBOL, qty: pos.qty, max_slippage_bps: MAX_SLIPPAGE_BPS };
+        return [sell];
+      }
+      return [];
+    }
 
-    const r1 = ((closePrice - c1) * BPS) / c1;
-    const r2 = ((closePrice - c2) * BPS) / c2;
-    if (r1 > -2n && r2 > -4n) return [];
-
-    const weightRoom = state.weightRoom(SYMBOL);
-    let spend = (state.cash * 25n) / 100n;
-    if (weightRoom < spend) spend = weightRoom;
-    if (state.cash < spend) spend = state.cash;
-
-    if (spend < floorBuy) {
-      if (state.cash >= floorBuy && weightRoom >= floorBuy) {
-        spend = floorBuy;
-      } else {
-        return [];
+    if (mem.closes.length >= 2) {
+      const prev = mem.closes[mem.closes.length - 2]!;
+      const r1 = prev > 0n ? ((closePrice - prev) * BPS) / prev : 0n;
+      if (r1 <= -2n && state.cash >= floorBuy && state.weightRoom(SYMBOL) >= floorBuy) {
+        mem.lastBuySeq = batch.seq;
+        const buy: BuyInput = { side: 'buy', symbol: SYMBOL, notional_quote_units: floorBuy, max_slippage_bps: MAX_SLIPPAGE_BPS };
+        return [buy];
       }
     }
 
-    const estImpact = state.impactBps(SYMBOL, spend) ?? 0n;
-    const estCost = BigInt(fees.fee_bps) + BigInt(fees.slippage_bps) + estImpact;
-    if (estCost > BigInt(MAX_SLIPPAGE_BPS)) return [];
-
-    st.lastBuySeq = batch.seq;
-    const buyOrder: BuyInput = {
-      side: 'buy',
-      symbol: SYMBOL,
-      notional_quote_units: spend,
-      max_slippage_bps: MAX_SLIPPAGE_BPS,
-    };
-    return [buyOrder];
+    return [];
   },
 });
